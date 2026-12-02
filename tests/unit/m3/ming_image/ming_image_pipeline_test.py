@@ -31,10 +31,18 @@ from maxtext.inference import sample
 from maxtext.m3.configs import config as config_lib
 from maxtext.m3.diffuser_pipelines import ming_image_pipeline
 
+try:
+  import torch as _TORCH  # The scheduler reference (diffusers FlowMatchEulerDiscreteScheduler) needs torch.
+except ImportError:
+  _TORCH = None
+
 # pylint: enable=wrong-import-position
 
 _CONFIG_PATH = os.path.join(
     os.path.dirname(__file__), "../../../../src/maxtext/m3/models/ming_image/configs/ming-image-0.1-design.yml"
+)
+_TINYV3_CONFIG_PATH = os.path.join(
+    os.path.dirname(__file__), "../../../../src/maxtext/m3/models/ming_image/configs/ming-image-0.1-tinyv3-preview.yml"
 )
 
 
@@ -53,6 +61,7 @@ def _reference_sigmas(num_inference_steps, image_seq_len):
   return scheduler.sigmas.numpy()
 
 
+@unittest.skipIf(_TORCH is None, "needs torch (diffusers FlowMatchEulerDiscreteScheduler reference)")
 class FlowMatchScheduleTest(parameterized.TestCase):
 
   @parameterized.parameters((12, 64 * 64), (12, 128 * 128), (12, 32 * 32), (50, 64 * 64), (2, 64 * 64))
@@ -92,6 +101,15 @@ class MingImageConfigTest(unittest.TestCase):
     self.assertEqual(config.guidance_scale, 1.0)
     self.assertIs(sample.get_pipeline_class(config), ming_image_pipeline.MingImagePipeline)
     self.assertTrue(sample._get_output_filename(config, "", 0).endswith(".png"))  # pylint: disable=protected-access
+    self.assertEqual(ming_image_pipeline.MingImagePipeline.text_encoder_class(config).__name__, "MingTextEncoder")
+
+  def test_tinyv3_config_and_dispatch(self):
+    config = config_lib.initialize([None, _TINYV3_CONFIG_PATH])
+    self.assertEqual(config.model_name, "ming-image-tinyv3")
+    self.assertEqual(config.pretrained_model_name_or_path, "inclusionAI/Ming-Image-0.1-TinyV3-Preview")
+    self.assertEqual(config.model_type, "T2I")
+    self.assertIs(sample.get_pipeline_class(config), ming_image_pipeline.MingImagePipeline)
+    self.assertEqual(ming_image_pipeline.MingImagePipeline.text_encoder_class(config).__name__, "MingTextEncoderV3")
 
 
 class _StubTokenizer:
@@ -191,18 +209,35 @@ _TINY_VAE = {
 }
 
 
-def _random_restored_checkpoint():
+def _tiny_text_components(model_name):
+  """(text-encoder class, its stored config, conditioning-head config) of a tiny `model_name` checkpoint."""
+  # pylint: disable=import-outside-toplevel
+  from maxtext.m3.models.ming_image import MingTextEncoder, MingTextEncoderV3
+
+  if model_name == "ming-image":
+    return MingTextEncoder, {"llm_config": _TINY_LLM}, _TINY_CONDITIONER
+  # TinyV3: BailingMoeV3VL text encoder (3 KDA + 1 MLA layers per group); 8 heads so the 8-device sharding divides.
+  from text_encoder_ming_v3_test import TINY_MLLM_CONFIG, TINY_TEXT_CONFIG  # sibling test module
+
+  text_config = dict(TINY_TEXT_CONFIG, num_attention_heads=8, num_key_value_heads=8)
+  mllm_config = {"mrope_section": TINY_MLLM_CONFIG["mrope_section"], "text_config": text_config}
+  conditioner = dict(_TINY_CONDITIONER, selected_hidden_states_layers=[2, 4, 6], llm_hidden_size=64)
+  return MingTextEncoderV3, mllm_config, conditioner
+
+
+def _random_restored_checkpoint(model_name="ming-image"):
   """An in-memory `restore_diffusers_checkpoint`-style dict with random tiny Ming-Image components."""
   # pylint: disable=import-outside-toplevel
   from flax import nnx
   from flax.traverse_util import flatten_dict, unflatten_dict
-  from maxtext.m3.models.ming_image import MingConditioner, MingConnector, MingImageTransformer, MingTextEncoder
+  from maxtext.m3.models.ming_image import MingConditioner, MingConnector, MingImageTransformer
   from maxtext.m3.models.wan.autoencoder_kl_wan import AutoencoderKLWan
 
+  text_encoder_cls, mllm_config, conditioner_config = _tiny_text_components(model_name)
   components = {
-      "mllm": (MingTextEncoder, {"llm_config": _TINY_LLM}),
+      "mllm": (text_encoder_cls, mllm_config),
       "connector": (MingConnector, _TINY_CONNECTOR),
-      "mlp": (MingConditioner, _TINY_CONDITIONER),
+      "mlp": (MingConditioner, conditioner_config),
       "transformer": (MingImageTransformer, _TINY_TRANSFORMER),
       "vae": (AutoencoderKLWan, _TINY_VAE),
   }
@@ -223,14 +258,18 @@ def _random_restored_checkpoint():
   return restored
 
 
-class MingImagePipelineSmokeTest(unittest.TestCase):
+class MingImagePipelineSmokeTest(parameterized.TestCase):
   """End-to-end tiny pipeline: checkpoint placement on the mesh, text encoding, sampling, RGBA decode."""
 
-  def test_tiny_pipeline_generates_rgba(self):
+  @parameterized.named_parameters(
+      ("design", "ming-image", _CONFIG_PATH),
+      ("tinyv3", "ming-image-tinyv3", _TINYV3_CONFIG_PATH),
+  )
+  def test_tiny_pipeline_generates_rgba(self, model_name, config_path):
     config = config_lib.initialize(
         [
             None,
-            _CONFIG_PATH,
+            config_path,
             "attention=dot_product",
             "height=64",
             "width=64",
@@ -240,15 +279,17 @@ class MingImagePipelineSmokeTest(unittest.TestCase):
             "vae_spatial=1",
         ]
     )
+    self.assertEqual(config.model_name, model_name)
     pipeline_cls = ming_image_pipeline.MingImagePipeline
-    original = ming_image_pipeline.text_encoder_ming.load_tokenizer
-    ming_image_pipeline.text_encoder_ming.load_tokenizer = lambda _: _StubTokenizer()
+    text_module = pipeline_cls.text_encoder_module(config)
+    original = text_module.load_tokenizer
+    text_module.load_tokenizer = lambda _: _StubTokenizer()
     original_snapshot = pipeline_cls._snapshot_dir  # pylint: disable=protected-access
     pipeline_cls._snapshot_dir = classmethod(lambda cls, cfg: "/nonexistent")  # pylint: disable=protected-access
     try:
-      pipeline = pipeline_cls.from_checkpoint(config, restored_checkpoint=_random_restored_checkpoint())
+      pipeline = pipeline_cls.from_checkpoint(config, restored_checkpoint=_random_restored_checkpoint(model_name))
     finally:
-      ming_image_pipeline.text_encoder_ming.load_tokenizer = original
+      text_module.load_tokenizer = original
       pipeline_cls._snapshot_dir = original_snapshot  # pylint: disable=protected-access
 
     images, trace = pipeline(prompt=["a red cube", "a blue poster with the word HELLO"], height=64, width=64)

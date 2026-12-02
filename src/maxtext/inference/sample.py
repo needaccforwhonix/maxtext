@@ -87,6 +87,7 @@ def call_pipeline(config, pipeline, prompt, negative_prompt, num_inference_steps
 MODEL_NAME_TO_PIPELINE = {
     "wan2.1": "wan_pipeline.WanPipeline2_1",
     "ming-image": "ming_image_pipeline.MingImagePipeline",
+    "ming-image-tinyv3": "ming_image_pipeline.MingImagePipeline",
 }
 
 
