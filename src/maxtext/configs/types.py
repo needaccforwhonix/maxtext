@@ -3854,6 +3854,21 @@ class GrainDataset(BaseModel):
           "checkpoint can be restored after a change in the number of data-loading shards."
       ),
   )
+  grain_elastic_num_shards: int = Field(
+      0,
+      ge=0,
+      description=(
+          "Number of virtual data shards when grain's `ElasticIterator` wraps an IterDataset (packing or a dataset"
+          " mixture): each mixture component is split into this many equal shards and the iterator checkpoints each"
+          " shard, so the checkpoint restores with any number of data-loading shards up to this value. When 0 (auto),"
+          " uses the total JobSet data-loading shards for Pathways elastic colocated runs, or the current data-loading"
+          " shard count otherwise. Set explicitly to at least the largest number of data-loading shards the run will"
+          " use (data-loading hosts times `num_data_replicas_per_process`) only if planning to resume on more hosts"
+          " than the current JobSet, and keep it fixed for the run. Keep it close to that number: each data-loading"
+          " shard runs one thread per virtual shard it holds, for every mixture component. Unused by the MapDataset"
+          " `ElasticIterator` (single source, no packing), which keeps one global index."
+      ),
+  )
   grain_worker_count: int = Field(1, description="Number of workers for Grain data loading.")
   grain_per_worker_buffer_size: int = Field(1, description="Per-worker buffer size for Grain train data loading.")
   grain_worker_count_eval: int = Field(1, description="Number of workers for Grain eval data loading.")

@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -38,6 +39,7 @@ from jax.sharding import Mesh
 from jax.experimental import mesh_utils
 
 from maxtext.configs import pyconfig
+from maxtext.input_pipeline import data_processing_utils
 from maxtext.input_pipeline import grain_data_processing
 from maxtext.input_pipeline import input_pipeline_utils
 from maxtext.input_pipeline import input_pipeline_interface
@@ -1482,6 +1484,626 @@ class GrainMixtureReadOptionsBudgetTest(parameterized.TestCase):
     for bad in ("a,0;b,1", "a,-0.1;b,1.1"):
       with self.assertRaisesRegex(ValueError, "must be > 0"):
         grain_data_processing._parse_arrayrecord_patterns(bad)  # pylint: disable=protected-access
+
+
+def _elastic_cfg(global_batch, **overrides):
+  """A duck-typed config with the fields `_make_elastic_iterator` and `format_and_batch` read."""
+  fields = {
+      "global_batch_size_to_load": global_batch,
+      "logical_global_batch_size_to_load": None,
+      "grain_num_threads": 2,
+      "grain_prefetch_buffer_size": 4,
+      "packing": False,
+      "grain_use_elastic_iterator": True,
+  }
+  fields.update(overrides)
+  return SimpleNamespace(**fields)
+
+
+def _identity_preprocessing(dataset):
+  return dataset
+
+
+class GrainElasticVirtualShardTest(parameterized.TestCase):
+  """ElasticIterator over IterDatasets built from virtual shards (dataset mixtures and packing)."""
+
+  def _write_mixture(self, tmpdir, weights, count=60):
+    """Writes one ArrayRecord file per mixture component and a mixture JSON; returns its path."""
+    mixture = {}
+    for name, weight in weights.items():
+      path = os.path.join(tmpdir, f"{name}.array_record")
+      if not os.path.exists(path):
+        _write_arrayrecord(path, name, count)
+      mixture[name] = {"path": path, "weight": weight}
+    mixture_path = os.path.join(tmpdir, f"mixture_{'_'.join(f'{k}{v}' for k, v in weights.items())}.json")
+    with open(mixture_path, "w", encoding="utf-8") as f:
+      json.dump(mixture, f)
+    return mixture_path
+
+  def _get_mixture(self, mixture_path, num_shards, shard_count, num_epoch=1, **kwargs):
+    return grain_data_processing.get_datasets(
+        "",
+        "arrayrecord",
+        shuffle=True,
+        shuffle_seed=3,
+        shuffle_buffer_size=1,
+        num_epoch=num_epoch,
+        dataloading_host_index=0,
+        dataloading_host_count=shard_count,
+        grain_worker_count=0,
+        grain_num_threads=kwargs.pop("grain_num_threads", 4),
+        grain_prefetch_buffer_size=kwargs.pop("grain_prefetch_buffer_size", 16),
+        grain_data_source_max_workers=2,
+        mixture_config_path=mixture_path,
+        elastic=True,
+        elastic_num_shards=num_shards,
+        **kwargs,
+    )
+
+  def _make_hosts(self, ds, shard_count, global_batch, preprocessing_fn=_identity_preprocessing, cfg=None):
+    cfg = cfg or _elastic_cfg(global_batch)
+    hosts = [
+        grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
+            ds, cfg, preprocessing_fn, shard_index=h, shard_count=shard_count
+        )
+        for h in range(shard_count)
+    ]
+    self.addCleanup(lambda: [it.close() for it in hosts])
+    return hosts
+
+  @staticmethod
+  def _read(hosts, steps):
+    return [x.decode("utf-8") for _ in range(steps) for it in hosts for x in next(it).tolist()]
+
+  def test_every_mixture_component_gets_the_same_virtual_shards(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      ds = self._get_mixture(self._write_mixture(tmpdir, {"a": 0.25, "b": 0.75}), num_shards=6, shard_count=2)
+    self.assertIsInstance(ds, grain.IterDataset)
+    components = ds._parents_structure  # pylint: disable=protected-access
+    self.assertEqual(sorted(components), ["a", "b"])
+    for component in components.values():
+      self.assertIsInstance(component, grain.experimental.InterleaveIterDataset)
+      self.assertLen(component._datasets, 6)  # pylint: disable=protected-access
+
+  def test_mixture_reads_every_record_once_across_hosts(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mixture_path = self._write_mixture(tmpdir, {"a": 0.5, "b": 0.5}, count=40)
+      ds = self._get_mixture(mixture_path, num_shards=4, shard_count=2)
+      hosts = self._make_hosts(ds, shard_count=2, global_batch=8)
+      self.assertTrue(all(isinstance(it, grain_data_processing.ElasticIterator) for it in hosts))
+      seen = self._read(hosts, steps=8)
+    self.assertLen(seen, 64)
+    self.assertLen(set(seen), 64)
+    self.assertEqual({x.split("_")[0] for x in seen}, {"a", "b"})
+    # Host h holds the virtual shards h, h + 2, ...: the shard states are keyed by global shard index.
+    self.assertEqual(sorted(hosts[0].get_shard_states()), [0, 2])
+    self.assertEqual(sorted(hosts[1].get_shard_states()), [1, 3])
+
+  @parameterized.named_parameters(("scale_up", 2, 4), ("scale_down", 4, 2))
+  def test_mixture_shard_states_restore_with_another_host_count(self, before, after):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mixture_path = self._write_mixture(tmpdir, {"a": 0.5, "b": 0.5}, count=200)
+      old_hosts = self._make_hosts(self._get_mixture(mixture_path, 8, before), before, global_batch=8)
+      seen_before = self._read(old_hosts, steps=3)
+      shard_states = {}
+      for it in old_hosts:
+        shard_states.update(it.get_shard_states())
+      self.assertEqual(sorted(shard_states), list(range(8)))
+      # Restore with weights changed as well, as a mid-training mixture update would.
+      new_path = self._write_mixture(tmpdir, {"a": 0.25, "b": 0.75}, count=200)
+      new_hosts = self._make_hosts(self._get_mixture(new_path, 8, after), after, global_batch=8)
+      for h, it in enumerate(new_hosts):
+        it.set_shard_states({k: v for k, v in shard_states.items() if k % after == h})
+      seen_after = self._read(new_hosts, steps=6)
+    self.assertLen(set(seen_before + seen_after), len(seen_before) + len(seen_after))
+    # The new weights apply after the restore: about a quarter of the records come from "a".
+    share_a = sum(x.startswith("a_") for x in seen_after) / len(seen_after)
+    self.assertBetween(share_a, 0.15, 0.35)
+
+  def test_mixture_keeps_per_component_read_budgets(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mixture_path = self._write_mixture(tmpdir, {"a": 0.05, "b": 0.25, "c": 0.70}, count=8)
+      ds = self._get_mixture(mixture_path, 8, 2, grain_num_threads=16, grain_prefetch_buffer_size=500)
+    budgets = {}
+    for name, interleave in ds._parents_structure.items():  # pylint: disable=protected-access
+      # pylint: disable=protected-access
+      options = interleave._datasets[0]._read_options
+      # 8 virtual shards on 2 hosts: each host reads its 4 shards round-robin, creating iterators inline.
+      self.assertEqual((interleave._cycle_length, interleave._num_make_iter_threads), (4, 0))
+      threads = 4 * (1 + options.num_threads)
+      buffer = 4 * (options.prefetch_buffer_size + interleave._iter_buffer_size)
+      # pylint: enable=protected-access
+      budgets[name] = (threads, buffer)
+    # Without virtual shards the budgets are (1, 25), (4, 125) and (12, 350). "a" and "b" have fewer than two reader
+    # threads per shard, so the interleave's one thread per shard reads it and holds its buffer; "c" also gets 2
+    # readers per shard, which with the interleave's thread makes its 12.
+    self.assertEqual(budgets, {"a": (4, 28), "b": (4, 128), "c": (12, 352)})
+
+  @parameterized.named_parameters(
+      ("finite_one_shard_per_host", 3, 32),
+      ("finite_four_shards_per_host", 3, 8),
+      ("infinite_one_shard_per_host", None, 32),
+      ("infinite_four_shards_per_host", None, 8),
+  )
+  def test_thirty_component_mixture_runs_one_thread_per_component_shard(self, num_epoch, hosts):
+    # 30 components, 32 virtual shards: a host holds s = 32 / hosts shards of each component, and each component's
+    # reader budget (ceil(16 / 30) = 1 thread) is below that, so the host runs 30 x s threads.
+    shards_per_host = 32 // hosts
+    names = [f"c{i}" for i in range(30)]
+    ds = grain_data_processing._mix_iter_datasets(  # pylint: disable=protected-access
+        [grain.MapDataset.range(i * 1000, (i + 1) * 1000) for i in range(30)],
+        [1.0] * 30,
+        names,
+        False,
+        0,
+        num_epoch,
+        0,
+        hosts,
+        16,
+        500,
+        32,
+    )
+    it = grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
+        ds, _elastic_cfg(hosts), _identity_preprocessing, shard_index=0, shard_count=hosts
+    )
+    self.addCleanup(it.close)
+    before = threading.active_count()
+    seen = [int(next(it)[0]) for _ in range(2 * 30 * shards_per_host)]
+    self.assertLen(set(seen), len(seen))
+    self.assertBetween(threading.active_count() - before, 30, 30 * shards_per_host)
+
+  def test_warns_when_interleaves_need_many_threads(self):
+    with mock.patch.object(grain_data_processing.max_logging, "warning") as warning:
+      grain_data_processing._warn_if_many_interleave_threads(30, 32, 8)  # pylint: disable=protected-access
+      warning.assert_not_called()
+      grain_data_processing._warn_if_many_interleave_threads(30, 32, 2)  # pylint: disable=protected-access
+      warning.assert_called_once()
+      self.assertIn("480 interleave threads", warning.call_args.args[0])
+
+  def test_virtual_shards_reject_fewer_shards_than_hosts(self):
+    with self.assertRaisesRegex(ValueError, "grain_elastic_num_shards"):
+      grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+          grain.MapDataset.range(10), 2, 4, 1, 1
+      )
+
+  def test_elastic_mixture_requires_virtual_shards(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      mixture_path = self._write_mixture(tmpdir, {"a": 0.5, "b": 0.5}, count=4)
+      with self.assertRaisesRegex(ValueError, "grain_elastic_num_shards > 0"):
+        self._get_mixture(mixture_path, num_shards=0, shard_count=1)
+
+  def test_single_source_without_virtual_shards_stays_a_map_dataset(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      path = os.path.join(tmpdir, "a.array_record")
+      _write_arrayrecord(path, "a", 8)
+      kwargs = {
+          "shuffle": False,
+          "shuffle_seed": 0,
+          "shuffle_buffer_size": 1,
+          "num_epoch": 1,
+          "dataloading_host_index": 0,
+          "dataloading_host_count": 2,
+          "grain_worker_count": 0,
+          "grain_num_threads": 1,
+          "grain_prefetch_buffer_size": 1,
+          "grain_data_source_max_workers": 1,
+          "elastic": True,
+      }
+      map_ds = grain_data_processing.get_datasets(path, "arrayrecord", **kwargs)
+      sharded = grain_data_processing.get_datasets(path, "arrayrecord", elastic_num_shards=4, **kwargs)
+    self.assertIsInstance(map_ds, grain.MapDataset)
+    self.assertLen(map_ds, 8)
+    self.assertIsInstance(sharded, grain.experimental.InterleaveIterDataset)
+    self.assertLen(sharded._datasets, 4)  # pylint: disable=protected-access
+
+  def test_finite_restore_after_unequal_reads_reads_every_record_once(self):
+    # Hosts read unequal amounts, as packers do. Each host reads its virtual shards round-robin, so none has run out
+    # while another is half read, and a restore with fewer hosts reads every record once.
+    def make(shard_count):
+      ds = grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+          grain.MapDataset.range(40), 4, shard_count, 1, 1
+      )
+      return self._make_hosts(ds, shard_count, global_batch=shard_count)
+
+    old_hosts = make(2)
+    seen = [int(next(old_hosts[0])[0]) for _ in range(5)] + [int(next(old_hosts[1])[0]) for _ in range(15)]
+    shard_states = {}
+    for it in old_hosts:
+      shard_states.update(it.get_shard_states())
+    (new_host,) = make(1)
+    new_host.set_shard_states(shard_states)
+    seen += [int(b[0]) for b in new_host]
+    self.assertCountEqual(seen, range(40))
+
+  def test_short_last_batch_ends_the_iterator(self):
+    # 10 records in 2 virtual shards read by one host in batches of 4: two full batches, then a short one is dropped.
+    ds = grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+        grain.MapDataset.range(10), 2, 1, 1, 1
+    )
+    (it,) = self._make_hosts(ds, shard_count=1, global_batch=4)
+    batches = list(it)
+    self.assertEqual([len(b) for b in batches], [4, 4])
+    values = np.concatenate(batches).tolist()
+    self.assertLen(set(values), 8)
+    self.assertTrue(set(values) <= set(range(10)))
+    with self.assertRaises(StopIteration):
+      next(it)
+
+  def test_iter_dataset_rejects_workers_and_padded_logical_batch(self):
+    ds = grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+        grain.MapDataset.range(16), 2, 1, 1, 1
+    )
+    with self.assertRaisesRegex(ValueError, "grain_worker_count=0"):
+      grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
+          ds, _elastic_cfg(4), _identity_preprocessing, 0, 1, mp_opts=grain.MultiprocessingOptions(num_workers=1)
+      )
+    with self.assertRaisesRegex(ValueError, "constant_padded"):
+      grain_data_processing._make_elastic_iterator(  # pylint: disable=protected-access
+          ds, _elastic_cfg(4, logical_global_batch_size_to_load=2), _identity_preprocessing, 0, 1
+      )
+
+  @staticmethod
+  def _packing_cfg(global_batch):
+    return _elastic_cfg(
+        global_batch,
+        packing=True,
+        grain_packing_type="first_fit",
+        max_target_length=8,
+        max_segments_per_seq=None,
+    )
+
+  @staticmethod
+  def _packing_pipeline(dataset, config, local_batch_size=None):
+    """Packs variable-length token sequences the way the pretrain pipeline does under the elastic iterator."""
+    dataset = dataset.map(lambda i: {"inputs": np.arange(1, 2 + i % 5, dtype=np.int32)})
+    dataset = dataset.map(lambda x: {"inputs": x["inputs"], "targets": x["inputs"]})
+    return data_processing_utils.format_and_batch(dataset, config, local_batch_size, 0, ("inputs", "targets"), None)
+
+  def test_packed_single_source_batches_and_uses_host_batch_bins(self):
+    cfg = self._packing_cfg(global_batch=8)
+    ds = grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+        grain.MapDataset.range(1000).repeat(None), 4, 2, 2, 4
+    )
+    pack = grain.experimental.FirstFitPackIterDataset
+    with mock.patch.object(data_processing_utils.grain.experimental, "FirstFitPackIterDataset", wraps=pack) as packer:
+      hosts = self._make_hosts(ds, 2, 8, functools.partial(self._packing_pipeline, config=cfg), cfg)
+    self.assertEqual({c.kwargs["num_packing_bins"] for c in packer.call_args_list}, {4})
+    for it in hosts:
+      batch = next(it)
+      self.assertEqual({k: v.shape for k, v in batch.items()}, {k: (4, 8) for k in batch})
+      self.assertIn("inputs_segmentation", batch)
+    self.assertEqual(sorted(hosts[0].get_shard_states()), [0, 2])
+
+  def test_packed_colocated_hosts_use_their_mesh_host_count(self):
+    # Three colocated hosts with two devices each, global batch 12: each packs into 4 bins and splits 4 rows over
+    # 2 devices, regardless of `jax.process_count()` in the colocated process.
+    cfg = self._packing_cfg(global_batch=12)
+    preprocessing_fn = functools.partial(
+        grain_data_processing._make_elastic_iterator,  # pylint: disable=protected-access
+        config=cfg,
+        preprocessing_fn=functools.partial(self._packing_pipeline, config=cfg),
+    )
+
+    def get_ds_fn(dataloading_host_index, dataloading_host_count):
+      del dataloading_host_index
+      return grain_data_processing._make_elastic_virtual_shards(  # pylint: disable=protected-access
+          grain.MapDataset.range(1000).repeat(None), 6, dataloading_host_count, 2, 4
+      )
+
+    devices = [mock.Mock(process_index=p) for p in (1, 2, 3, 1, 2, 3)]
+    remote_iterators = []
+    pack = grain.experimental.FirstFitPackIterDataset
+    with mock.patch.object(data_processing_utils.grain.experimental, "FirstFitPackIterDataset", wraps=pack) as packer:
+      for local_process in (1, 2, 3):
+        remote_it = multihost_dataloading.RemoteIterator(
+            get_ds_fn=get_ds_fn,
+            preprocessing_fn=preprocessing_fn,
+            global_shape=(12, 8),
+            checkpoint_path="",
+            elastic=True,
+        )
+        sharding = SimpleNamespace(
+            device_set=set(devices), addressable_devices={d for d in devices if d.process_index == local_process}
+        )
+        remote_it.build(SimpleNamespace(sharding=sharding))
+        remote_iterators.append(remote_it)
+    self.addCleanup(lambda: [it.close() for it in remote_iterators])
+    self.assertEqual({c.kwargs["num_packing_bins"] for c in packer.call_args_list}, {4})
+    for remote_it in remote_iterators:
+      batch = next(remote_it.iterator)
+      self.assertEqual(batch["inputs"].shape, (4, 8))
+      self.assertLen(np.split(batch["inputs"], 2, axis=0), 2)
+
+  def test_uses_elastic_iter_dataset(self):
+    def cfg(**kw):
+      fields = {
+          "grain_use_elastic_iterator": True,
+          "packing": False,
+          "grain_train_mixture_config_path": "",
+          "grain_train_files": "a",
+      }
+      fields.update(kw)
+      return SimpleNamespace(**fields)
+
+    self.assertFalse(grain_data_processing.uses_elastic_iter_dataset(cfg()))
+    self.assertFalse(
+        grain_data_processing.uses_elastic_iter_dataset(cfg(grain_use_elastic_iterator=False, packing=True))
+    )
+    self.assertTrue(grain_data_processing.uses_elastic_iter_dataset(cfg(packing=True)))
+    self.assertTrue(grain_data_processing.uses_elastic_iter_dataset(cfg(grain_train_files="a,1;b,2")))
+    self.assertTrue(grain_data_processing.uses_elastic_iter_dataset(cfg(grain_train_mixture_config_path="m.json")))
+
+
+class GrainElasticNumShardsAutoTest(parameterized.TestCase):
+  """Tests auto-computation and explicit override of `grain_elastic_num_shards`."""
+
+  @staticmethod
+  def _fake_mesh(devices):
+    return SimpleNamespace(devices=np.array(devices, dtype=object), size=len(devices))
+
+  @staticmethod
+  def _pathways_devices(slice_indices, hosts_per_slice, chips_per_host=4):
+    """Builds controller-side Pathways devices where every device has `process_index == 0`."""
+    return [
+        SimpleNamespace(slice_index=s, logical_task_id=h, process_index=0, task_id=0)
+        for s in slice_indices
+        for h in range(hosts_per_slice)
+        for _ in range(chips_per_host)
+    ]
+
+  @staticmethod
+  def _resolve_cfg(**overrides):
+    fields = {
+        "grain_elastic_num_shards": 0,
+        "colocated_python_data_input": False,
+        "elastic_enabled": False,
+        "num_data_replicas_per_process": 1,
+        "data_replica_index": 0,
+        "expansion_factor_real_data": -1,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+  @staticmethod
+  def _train_iter_cfg(**overrides):
+    fields = {
+        "global_batch_size_to_load": 16,
+        "logical_global_batch_size_to_load": None,
+        "max_target_length": 16,
+        "grain_file_type": "arrayrecord",
+        "grain_train_files": "/unused/data.array_record",
+        "grain_train_mixture_config_path": "",
+        "hf_path": "",
+        "dataset_path": "",
+        "dataset_name": "",
+        "train_split": "",
+        "enable_data_shuffling": False,
+        "data_shuffle_seed": 0,
+        "grain_shuffle_buffer_size": 1,
+        "num_epoch": 1,
+        "grain_worker_count": 0,
+        "grain_per_worker_buffer_size": 1,
+        "grain_num_threads": 2,
+        "grain_prefetch_buffer_size": 4,
+        "grain_data_source_max_workers": 2,
+        "grain_index_storage_option": None,
+        "grain_use_elastic_iterator": True,
+        "grain_elastic_num_shards": 0,
+        "packing": True,
+        "hf_access_token": None,
+        "train_data_columns": ["text"],
+        "tokenize_train_data": False,
+        "use_sft": False,
+        "use_dpo": False,
+        "use_multimodal": False,
+        "colocated_python_data_input": False,
+        "elastic_enabled": False,
+        "checkpoint_dir": "",
+        "expansion_factor_real_data": -1,
+        "generate_padding_batch_train": False,
+        "num_data_replicas_per_process": 1,
+        "data_replica_index": 0,
+        "steps": 0,
+        "mmap_npy_split": "",
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+  def test_auto_non_colocated_uses_dataloading_shard_count(self):
+    mesh = self._fake_mesh([SimpleNamespace(process_index=p, task_id=p) for p in range(4)])
+    with (
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(grain_data_processing.max_logging, "log") as log,
+    ):
+      k_plain = grain_data_processing._resolve_elastic_num_shards(  # pylint: disable=protected-access
+          self._resolve_cfg(), mesh, [0, 1, 2, 3]
+      )
+      k_replicas = grain_data_processing._resolve_elastic_num_shards(  # pylint: disable=protected-access
+          self._resolve_cfg(num_data_replicas_per_process=2), mesh, [0, 1]
+      )
+    self.assertEqual(k_plain, 4)
+    self.assertEqual(k_replicas, 4)
+    self.assertIn("grain_elastic_num_shards=4", log.call_args_list[0].args[0])
+
+  def test_auto_pathways_head_node_elastic_uses_controller_shard_count(self):
+    # Pathways head-node loading (colocated=False, elastic_enabled=True): only the single controller loads data.
+    mesh = self._fake_mesh(self._pathways_devices([0, 1, 2], hosts_per_slice=2))
+    manager = SimpleNamespace(total_slice_count=3, active_slice_indices=frozenset({0, 1, 2}))
+    cfg = self._resolve_cfg(colocated_python_data_input=False, elastic_enabled=True)
+    with (
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(elastic_utils, "elastic_enabled", return_value=True),
+        mock.patch.object(elastic_utils, "elastic_manager", manager),
+    ):
+      k = grain_data_processing._resolve_elastic_num_shards(cfg, mesh, [0])  # pylint: disable=protected-access
+    self.assertEqual(k, 1)
+
+  @parameterized.named_parameters(
+      ("pathways_devices", "pathways"),
+      ("process_index_devices", "process_index"),
+  )
+  def test_auto_colocated_non_elastic_uses_live_hosts(self, device_style):
+    if device_style == "pathways":
+      devices = self._pathways_devices([0], hosts_per_slice=2, chips_per_host=4)
+    else:
+      devices = [SimpleNamespace(process_index=h, task_id=h) for h in range(2) for _ in range(4)]
+    mesh = self._fake_mesh(devices)
+    cfg = self._resolve_cfg(colocated_python_data_input=True, elastic_enabled=False)
+    with mock.patch.object(grain_data_processing.max_logging, "log") as log:
+      k = grain_data_processing._resolve_elastic_num_shards(cfg, mesh, [0])  # pylint: disable=protected-access
+    self.assertEqual(k, 2)
+    self.assertIn("grain_elastic_num_shards=2", log.call_args.args[0])
+
+  @parameterized.named_parameters(
+      ("healthy_3_of_3_slices", [0, 1, 2], 3, 2, 6),
+      ("degraded_boot_2_of_3_slices", [0, 2], 3, 2, 6),
+      ("degraded_boot_1_of_4_slices", [2], 4, 2, 8),
+      ("degraded_boot_single_host_slices", [0, 1], 3, 1, 3),
+  )
+  def test_auto_colocated_elastic_scales_to_total_jobset_slices(
+      self, active_slices, total_slices, hosts_per_slice, expected_k
+  ):
+    mesh = self._fake_mesh(self._pathways_devices(active_slices, hosts_per_slice=hosts_per_slice))
+    manager = SimpleNamespace(total_slice_count=total_slices, active_slice_indices=frozenset(active_slices))
+    cfg = self._resolve_cfg(colocated_python_data_input=True, elastic_enabled=True)
+    with (
+        mock.patch.object(elastic_utils, "elastic_enabled", return_value=True),
+        mock.patch.object(elastic_utils, "elastic_manager", manager),
+        mock.patch.object(grain_data_processing.max_logging, "log") as log,
+    ):
+      k = grain_data_processing._resolve_elastic_num_shards(cfg, mesh, [0])  # pylint: disable=protected-access
+    self.assertEqual(k, expected_k)
+    self.assertIn(f"grain_elastic_num_shards={expected_k}", log.call_args.args[0])
+
+  def test_auto_colocated_elastic_falls_back_to_repr_logical_task(self):
+    class _ReprOnlyPathwaysDevice:
+
+      def __init__(self, slice_index, logical_task):
+        self.slice_index = slice_index
+        self.process_index = 0
+        self.task_id = 0
+        self._logical_task = logical_task
+
+      def __repr__(self):
+        return f"device(0,TPU,logical_task={self._logical_task},slice={self.slice_index})"
+
+    devices = [_ReprOnlyPathwaysDevice(s, h) for s in (0, 2) for h in (0, 1) for _ in range(4)]
+    mesh = self._fake_mesh(devices)
+    manager = SimpleNamespace(total_slice_count=3, active_slice_indices=frozenset({0, 2}))
+    cfg = self._resolve_cfg(colocated_python_data_input=True, elastic_enabled=True)
+    with (
+        mock.patch.object(elastic_utils, "elastic_enabled", return_value=True),
+        mock.patch.object(elastic_utils, "elastic_manager", manager),
+    ):
+      k = grain_data_processing._resolve_elastic_num_shards(cfg, mesh, [0])  # pylint: disable=protected-access
+    self.assertEqual(k, 6)
+
+  def test_explicit_grain_elastic_num_shards_overrides_auto(self):
+    mesh = self._fake_mesh(self._pathways_devices([0, 2], hosts_per_slice=2))
+    manager = SimpleNamespace(total_slice_count=3, active_slice_indices=frozenset({0, 2}))
+    colocated_cfg = self._resolve_cfg(
+        grain_elastic_num_shards=12, colocated_python_data_input=True, elastic_enabled=True
+    )
+    non_colocated_cfg = self._resolve_cfg(grain_elastic_num_shards=8, colocated_python_data_input=False)
+    with (
+        mock.patch.object(elastic_utils, "elastic_enabled", return_value=True),
+        mock.patch.object(elastic_utils, "elastic_manager", manager),
+        mock.patch.object(grain_data_processing.max_logging, "log") as log,
+    ):
+      self.assertEqual(
+          grain_data_processing._resolve_elastic_num_shards(  # pylint: disable=protected-access
+              colocated_cfg, mesh, [0]
+          ),
+          12,
+      )
+      self.assertEqual(
+          grain_data_processing._resolve_elastic_num_shards(  # pylint: disable=protected-access
+              non_colocated_cfg, mesh, [0, 1]
+          ),
+          8,
+      )
+    log.assert_not_called()
+
+  def test_make_grain_train_iterator_auto_wires_degraded_colocated_elastic(self):
+    # 2 of 3 slices live, 2 hosts/slice (16 chips): auto K must be 3 * 2 = 6, not 4.
+    mesh = self._fake_mesh(self._pathways_devices([0, 2], hosts_per_slice=2, chips_per_host=4))
+    manager = SimpleNamespace(total_slice_count=3, active_slice_indices=frozenset({0, 2}))
+    cfg = self._train_iter_cfg(colocated_python_data_input=True, elastic_enabled=True, grain_elastic_num_shards=0)
+    with (
+        mock.patch.object(elastic_utils, "elastic_enabled", return_value=True),
+        mock.patch.object(elastic_utils, "elastic_manager", manager),
+        mock.patch.object(multihost_dataloading, "RemoteIteratorWrapper") as wrapper,
+    ):
+      grain_data_processing.make_grain_train_iterator(cfg, mesh, [0])
+    loader = wrapper.call_args.args[0]
+    self.assertEqual(loader._get_ds_fn.keywords["elastic_num_shards"], 6)  # pylint: disable=protected-access
+
+  def test_make_grain_train_iterator_auto_wires_non_colocated_and_head_node(self):
+    mesh = self._fake_mesh(self._pathways_devices([0, 1], hosts_per_slice=2, chips_per_host=4))
+    manager = SimpleNamespace(total_slice_count=3, active_slice_indices=frozenset({0, 1}))
+    for elastic_on, process_indices, expected_k in ((False, [0, 1, 2, 3], 4), (True, [0], 1)):
+      cfg = self._train_iter_cfg(
+          colocated_python_data_input=False, elastic_enabled=elastic_on, grain_elastic_num_shards=0
+      )
+      with (
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(elastic_utils, "elastic_enabled", return_value=elastic_on),
+          mock.patch.object(elastic_utils, "elastic_manager", manager if elastic_on else None),
+          mock.patch.object(grain_data_processing, "get_datasets", return_value="ds") as get_ds,
+          mock.patch.object(grain_data_processing, "_make_elastic_iterator", return_value="it"),
+          mock.patch.object(multihost_dataloading, "MultiHostDataLoadIterator"),
+      ):
+        grain_data_processing.make_grain_train_iterator(cfg, mesh, process_indices)
+      self.assertEqual(get_ds.call_args.kwargs["elastic_num_shards"], expected_k)
+
+  def test_make_grain_train_iterator_keeps_unpacked_single_source_at_zero(self):
+    mesh = self._fake_mesh(self._pathways_devices([0, 1], hosts_per_slice=2, chips_per_host=4))
+    cfg = self._train_iter_cfg(
+        packing=False,
+        grain_train_files="/unused/data.array_record",
+        grain_train_mixture_config_path="",
+        grain_elastic_num_shards=0,
+    )
+    with (
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(grain_data_processing, "get_datasets", return_value="ds") as get_ds,
+        mock.patch.object(grain_data_processing, "_make_elastic_iterator", return_value="it"),
+        mock.patch.object(multihost_dataloading, "MultiHostDataLoadIterator"),
+    ):
+      grain_data_processing.make_grain_train_iterator(cfg, mesh, [0, 1])
+    self.assertEqual(get_ds.call_args.kwargs["elastic_num_shards"], 0)
+
+
+class GrainElasticColocatedWorkersTest(unittest.TestCase):
+  """The colocated elastic path passes `grain_worker_count` to `ElasticIterator`, like the one-process-per-host path."""
+
+  def test_colocated_elastic_iterator_gets_worker_options(self):
+    config = pyconfig.initialize(
+        [sys.argv[0], get_test_config_path()],
+        run_name="test_colocated_elastic_workers",
+        base_output_directory=get_test_local_output_directory(),
+        enable_checkpointing=False,
+        enable_single_controller=True,
+        colocated_python_data_input=True,
+        per_device_batch_size=1.0,
+        dataset_type="grain",
+        grain_file_type="arrayrecord",
+        grain_train_files="/unused/data.array_record",
+        grain_use_elastic_iterator=True,
+        grain_worker_count=3,
+        grain_per_worker_buffer_size=2,
+        packing=False,
+        tokenizer_path=os.path.join(MAXTEXT_ASSETS_ROOT, "tokenizers", "tokenizer.default"),
+        max_target_length=16,
+    )
+    mesh = Mesh(mesh_utils.create_device_mesh((len(jax.devices()),)), ("data",))
+    with mock.patch.object(multihost_dataloading, "RemoteIteratorWrapper") as wrapper:
+      grain_data_processing.make_grain_train_iterator(config, mesh, [0])
+    preprocessing_fn = wrapper.call_args.args[1]
+    self.assertIs(
+        preprocessing_fn.func, grain_data_processing._make_elastic_iterator  # pylint: disable=protected-access
+    )
+    self.assertEqual(preprocessing_fn.keywords["mp_opts"], grain.MultiprocessingOptions(3, 2))
 
 
 if __name__ == "__main__":
