@@ -35,6 +35,7 @@ from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.models.qwen3.modeling_qwen3 import create_qwen3_model  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next import qwen3_8_flops  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_8_flash_next.modeling_qwen3_8_flash_next import create_qwen3_8_flash_next_model  # pylint: disable=no-name-in-module
+from maxtext.m3.models.qwen3_moe import modeling_qwen3_moe  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3_vl.modeling_qwen3_vl import create_qwen3_vl_model  # pylint: disable=no-name-in-module
 from maxtext.m3.models.qwen3 import qwen3_flops  # pylint: disable=no-name-in-module
 
@@ -64,6 +65,10 @@ MODEL_REGISTRY: dict[str, Callable] = {
     "granite-3.0-1b-a400m": create_granitemoe_model,
     "granitemoe": create_granitemoe_model,
     "qwen3-0.6b": create_qwen3_model,
+    "qwen3-30b-a3b": modeling_qwen3_moe.create_qwen3_moe_model,
+    "qwen3-30b-a3b-base": modeling_qwen3_moe.create_qwen3_moe_model,
+    "qwen3-235b-a22b": modeling_qwen3_moe.create_qwen3_moe_model,
+    "qwen3-480b-a35b": modeling_qwen3_moe.create_qwen3_moe_model,
     "qwen3-vl-2b": create_qwen3_vl_model,
     "qwen3.8-flash-next": create_qwen3_8_flash_next_model,
     # Debug-only mini variant of qwen3.8-flash-next: same architecture and constructor, shrunk to
@@ -77,12 +82,25 @@ MODEL_SUPPORTED_MESH_AXES: dict[str, tuple[str, ...]] = {
     "granite-3.0-1b-a400m": _FOUR_AXIS_MESH,
     "granitemoe": _FOUR_AXIS_MESH,
     "qwen3-0.6b": m3_sharding.DEFAULT_SHARDING_AXES,
+    "qwen3-30b-a3b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
+    "qwen3-30b-a3b-base": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
+    "qwen3-235b-a22b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
+    "qwen3-480b-a35b": modeling_qwen3_moe.QWEN3_MOE_MESH_AXES,
     "qwen3-vl-2b": _FOUR_AXIS_MESH,
     "qwen3.8-flash-next": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
     "qwen3.8-flash-next-mini": ("data", "fsdp", "fsdp_transpose", "tensor", "tensor_sequence", "expert"),
 }
 MODEL_EXPLICIT_SHARDING_SUPPORT: frozenset[str] = frozenset({"qwen3-0.6b"})
-MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset({"qwen3.8-flash-next", "qwen3.8-flash-next-mini"})
+MODEL_MOE_EXECUTOR_SUPPORT: frozenset[str] = frozenset(
+    {
+        "qwen3-30b-a3b",
+        "qwen3-30b-a3b-base",
+        "qwen3-235b-a22b",
+        "qwen3-480b-a35b",
+        "qwen3.8-flash-next",
+        "qwen3.8-flash-next-mini",
+    }
+)
 
 
 def _unsupported_model_mesh_settings(config) -> dict[str, object]:
